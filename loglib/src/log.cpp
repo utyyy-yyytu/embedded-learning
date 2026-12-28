@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -9,9 +11,13 @@
 #include <ctime>
 #include <fcntl.h>
 #include <mutex>
+#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -60,12 +66,33 @@ bool writeAll(int fd, const char* data, std::size_t length)
 
 const std::size_t Logger::kBufferSize;
 
-Logger::Logger() : fd_(STDERR_FILENO), minLevel_(LogLevel::INFO), bufUsed_(0)
+Logger::Logger()
+    : fd_(STDERR_FILENO),
+      minLevel_(LogLevel::INFO),
+      bufUsed_(0),
+      queueMaxSize_(8192),
+      policy_(OverflowPolicy::Block),
+      dropped_(0),
+      stopping_(false),
+      acceptedCount_(0),
+      processedCount_(0)
 {
+    worker_ = std::thread(&Logger::workerLoop, this);
 }
 
 Logger::~Logger()
 {
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        stopping_.store(true);
+    }
+    queueCv_.notify_all();
+    notFullCv_.notify_all();
+
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     flushBufferLocked();
 
@@ -82,10 +109,15 @@ Logger& Logger::instance()
     return logger;
 }
 
-void Logger::init(const char* file, LogLevel level)
+void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
+                  std::size_t queueMaxSize)
 {
     if (file == nullptr || *file == '\0') {
         std::fprintf(stderr, "loglib: init failed: empty file path\n");
+        return;
+    }
+    if (queueMaxSize == 0) {
+        std::fprintf(stderr, "loglib: init failed: queue size must be positive\n");
         return;
     }
 
@@ -97,19 +129,28 @@ void Logger::init(const char* file, LogLevel level)
     }
 
     Logger& self = instance();
-    std::lock_guard<std::mutex> lock(self.mutex_);
+    self.flush();
 
-    self.flushBufferLocked();
-    if (self.fd_ >= 0 && self.fd_ != STDERR_FILENO) {
-        ::close(self.fd_);
+    {
+        std::lock_guard<std::mutex> lock(self.queueMutex_);
+        self.policy_ = policy;
+        self.queueMaxSize_ = queueMaxSize;
     }
-    self.fd_ = newFd;
+    {
+        std::lock_guard<std::mutex> lock(self.mutex_);
+        self.flushBufferLocked();
+
+        if (self.fd_ >= 0 && self.fd_ != STDERR_FILENO) {
+            ::close(self.fd_);
+        }
+        self.fd_ = newFd;
+    }
     self.minLevel_.store(level);
 }
 
 void Logger::log(LogLevel level, const char* file, int line, const char* fmt, ...)
 {
-    if (level < minLevel_.load() || fmt == nullptr) {
+    if (fmt == nullptr || stopping_.load() || level < minLevel_.load()) {
         return;
     }
 
@@ -151,18 +192,54 @@ void Logger::log(LogLevel level, const char* file, int line, const char* fmt, ..
         record[length - 1] = '\n';
     }
 
+    std::string queued(record, length);
+
+    {
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        if (stopping_.load()) {
+            return;
+        }
+
+        if (policy_ == OverflowPolicy::Block) {
+            notFullCv_.wait(lock, [this]() {
+                return stopping_.load() ||
+                       queue_.size() < queueMaxSize_;
+            });
+            if (stopping_.load()) {
+                return;
+            }
+        } else if (queue_.size() >= queueMaxSize_) {
+            dropped_.fetch_add(1);
+            return;
+        }
+
+        queue_.push_back(std::move(queued));
+        ++acceptedCount_;
+    }
+    queueCv_.notify_one();
+}
+
+void Logger::flush()
+{
+    std::size_t target = 0;
+    {
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        target = acceptedCount_;
+        flushDoneCv_.wait(lock, [this, target]() {
+            return processedCount_ >= target;
+        });
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ < 0) {
-        return;
+    if (fd_ >= 0 && fd_ != STDERR_FILENO) {
+        while (::fsync(fd_) == -1 && errno == EINTR) {
+        }
     }
-    if (length > kBufferSize - bufUsed_) {
-        flushBufferLocked();
-    }
-    std::memcpy(buffer_ + bufUsed_, record, length);
-    bufUsed_ += length;
-    if (bufUsed_ == kBufferSize) {
-        flushBufferLocked();
-    }
+}
+
+std::size_t Logger::droppedCount()
+{
+    return instance().dropped_.load();
 }
 
 void Logger::flushBufferLocked()
@@ -177,13 +254,65 @@ void Logger::flushBufferLocked()
     bufUsed_ = 0;
 }
 
-void Logger::flush()
+void Logger::appendRecordLocked(const std::string& record)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    flushBufferLocked();
+    const std::size_t length = record.size();
+    if (length > kBufferSize) {
+        return;
+    }
+    if (length > kBufferSize - bufUsed_) {
+        flushBufferLocked();
+    }
 
-    if (fd_ >= 0 && fd_ != STDERR_FILENO) {
-        while (::fsync(fd_) == -1 && errno == EINTR) {
+    std::memcpy(buffer_ + bufUsed_, record.data(), length);
+    bufUsed_ += length;
+    if (bufUsed_ == kBufferSize) {
+        flushBufferLocked();
+    }
+}
+
+void Logger::workerLoop()
+{
+    std::vector<std::string> batch;
+
+    for (;;) {
+        batch.clear();
+        std::size_t batchEnd = 0;
+        bool stopping = false;
+
+        {
+            std::unique_lock<std::mutex> lock(queueMutex_);
+            queueCv_.wait_for(lock, std::chrono::seconds(1),
+                              [this]() {
+                                  return !queue_.empty() || stopping_.load();
+                              });
+
+            while (!queue_.empty()) {
+                batch.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            batchEnd = acceptedCount_;
+            stopping = stopping_.load();
+        }
+        notFullCv_.notify_all();
+
+        if (!batch.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (std::size_t i = 0; i < batch.size(); ++i) {
+                    appendRecordLocked(batch[i]);
+                }
+                flushBufferLocked();
+            }
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                processedCount_ = batchEnd;
+            }
+            flushDoneCv_.notify_all();
+        }
+
+        if (stopping && batch.empty()) {
+            break;
         }
     }
 }

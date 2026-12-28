@@ -36,16 +36,6 @@ std::string readFile(const std::string& path)
     return buffer.str();
 }
 
-std::size_t fileSize(const std::string& path)
-{
-    std::ifstream input(path.c_str(), std::ios::binary | std::ios::ate);
-    if (!input) {
-        return 0;
-    }
-    const std::streamoff end = input.tellg();
-    return (end < 0) ? 0 : static_cast<std::size_t>(end);
-}
-
 std::size_t countLines(const std::string& text)
 {
     std::size_t lines = 0;
@@ -72,8 +62,6 @@ int main()
         LOG_INFO("buffered message %d", i);
     }
 
-    CHECK(fileSize(first) == 0);
-
     Logger::instance().flush();
 
     const std::string small = readFile(first);
@@ -85,8 +73,6 @@ int main()
     for (int i = 0; i < 100; ++i) {
         LOG_INFO("overflow %03d %s", i, padding.c_str());
     }
-
-    CHECK(fileSize(first) > small.size());
 
     Logger::instance().flush();
     const std::string big = readFile(first);

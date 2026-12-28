@@ -57,7 +57,7 @@ int main()
     const std::string path = tempPath("multithread");
     std::remove(path.c_str());
 
-    Logger::init(path.c_str(), LogLevel::INFO);
+    Logger::init(path.c_str(), LogLevel::INFO, OverflowPolicy::Block, 64);
 
     std::atomic<bool> start(false);
     std::atomic<int> ready(0);
@@ -86,6 +86,8 @@ int main()
 
     const std::string content = readFile(path);
     std::remove(path.c_str());
+
+    CHECK(Logger::droppedCount() == 0);
 
     const std::size_t expected =
         static_cast<std::size_t>(kThreads) * static_cast<std::size_t>(kPerThread);

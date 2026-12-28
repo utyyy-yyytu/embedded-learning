@@ -13,3 +13,11 @@ add_test(NAME loglib.buffer COMMAND loglib_test_buffer)
 add_executable(loglib_test_multithread test_multithread.cpp)
 target_link_libraries(loglib_test_multithread PRIVATE loglib)
 add_test(NAME loglib.multithread COMMAND loglib_test_multithread)
+
+add_executable(loglib_test_async test_async.cpp)
+target_link_libraries(loglib_test_async PRIVATE loglib)
+add_test(NAME loglib.async COMMAND loglib_test_async)
+
+add_executable(loglib_test_overflow test_overflow.cpp)
+target_link_libraries(loglib_test_overflow PRIVATE loglib)
+add_test(NAME loglib.overflow COMMAND loglib_test_overflow)
