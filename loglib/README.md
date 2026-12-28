@@ -2,7 +2,7 @@
 
 通用多线程异步日志组件（C++11 / Linux），面向嵌入式现场日志场景。
 
-> 当前完成 Step 1 最简同步日志：支持日志级别过滤、格式化、写入文件、默认写 `stderr` 和显式 `fsync`。当前没有线程安全、异步队列、滚动归档和崩溃处理。
+> 当前完成 Step 2 线程安全（mutex + 缓冲批量写）：共享日志缓冲区由 `std::mutex` 保护，级别变量使用 `std::atomic`，多条记录先进入 64KB 缓冲区再批量写出。仍是同步日志，尚无后台线程、异步队列、滚动归档和崩溃处理。
 
 ## 构建与测试
 
@@ -14,9 +14,17 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-验收标准是 `100% tests passed, 0 tests failed out of 2`。两条测试分别覆盖主要日志行为和未初始化时默认写 `stderr`；它们仍只验证单线程功能，不代表线程安全。
+验收标准是 `100% tests passed, 0 tests failed out of 4`。四条测试分别覆盖基本日志格式、未初始化时默认写 `stderr`、缓冲区行为和 4 线程并发写日志。
 
-此外，ASan+UBSan 构建下 CTest 2/2 通过，Valgrind 对两个测试均报告 0 errors、退出时 0 bytes in use。
+## 验证记录
+
+测试环境：Ubuntu 24.04、GCC 13.3.0、Valgrind 3.22.0。
+
+- Debug CTest：4/4 通过。
+- ASan + UBSan：4/4 通过，无 Sanitizer 报告。
+- TSan：4/4 通过，无数据竞争报告（本机需用 `setarch "$(uname -m)" -R ...` 运行）。
+- Valgrind：四条测试均为 0 errors，退出时 0 bytes in use。
+- 不加锁反例（只在 `/tmp` 副本中删去 `lock_guard`，不提交）：TSan 报告 3 个 data race；一次运行中测试只得到 1580/4000 行，并报告 69 条坏行、3105 个计数异常。
 
 ## 特性进度
 
@@ -24,7 +32,7 @@ ctest --test-dir build --output-on-failure
 
 - [x] Step 0：仓库骨架、CMake/CTest 空壳、环境自检与 CI
 - [x] Step 1：最简同步日志
-- [ ] Step 2：线程安全（mutex + 缓冲批量写）
+- [x] Step 2：线程安全（mutex + 缓冲批量写）
 - [ ] Step 3：有界异步队列
 - [ ] Step 4：有界 RingBuffer，固定内存、热路径零分配
 - [ ] Step 5：按大小滚动归档
@@ -45,14 +53,16 @@ ctest --test-dir build --output-on-failure
 
 ## 已知限制
 
-当前实现（Step 1）：
+当前实现（Step 2）：
 
-- 没有锁，不能多线程同时调用日志接口或与 `init()` 并发；Step 2 解决。
-- 调用线程同步完成格式化和 `write()`；写入慢会拖慢调用线程。
+- 仍是同步日志：格式化在锁外，但向缓冲区追加、缓冲区满时的 `write()` 都在锁内；写入慢时其他线程要等锁。
+- 缓冲区未满时，日志可能暂时留在内存中，直到缓冲区满、显式 `flush()` 或正常退出析构时写出；没有后台定时刷新。
 - 消息正文缓冲为 1024 字节，完整记录缓冲为 2048 字节；超长会截断，没有丢弃统计。
 - 级别过滤在 `log()` 内部，被过滤日志的参数表达式仍会被求值。
 - `FATAL` 只是级别名称，不会终止进程。
-- 日志文件只会追加，没有滚动；`init()` 切换文件前也不会自动 `fsync` 旧文件。
+- 日志文件只会追加，没有滚动；`init()` 切换文件前会刷出旧缓冲，但不会自动 `fsync` 旧文件。
+- 线程之间的日志顺序不保证；保证单条记录完整、不丢、不重复（由并发测试覆盖）。
+- 并发测试目前只覆盖 4 个线程同时 `log()`；`init()`、`flush()` 与日志并发虽有锁保护，但没有单独压测。
 
 后续 Step 还会涉及的边界（TODO）：容量/丢弃策略的后果、SPSC 只能单产单消、崩溃处理是 best-effort、滚动不是断电事务。
 

@@ -5,3 +5,11 @@ add_test(NAME loglib.logger COMMAND loglib_test_logger)
 add_executable(loglib_test_default_stderr test_default_stderr.cpp)
 target_link_libraries(loglib_test_default_stderr PRIVATE loglib)
 add_test(NAME loglib.default_stderr COMMAND loglib_test_default_stderr)
+
+add_executable(loglib_test_buffer test_buffer.cpp)
+target_link_libraries(loglib_test_buffer PRIVATE loglib)
+add_test(NAME loglib.buffer COMMAND loglib_test_buffer)
+
+add_executable(loglib_test_multithread test_multithread.cpp)
+target_link_libraries(loglib_test_multithread PRIVATE loglib)
+add_test(NAME loglib.multithread COMMAND loglib_test_multithread)

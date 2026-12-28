@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+#include <mutex>
+
 enum class LogLevel {
     DEBUG = 0,
     INFO,
@@ -19,14 +23,21 @@ public:
     void flush();
 
 private:
+    static const std::size_t kBufferSize = 64 * 1024;
+
     Logger();
     ~Logger();
 
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
 
+    void flushBufferLocked();
+
     int fd_;
-    LogLevel minLevel_;
+    std::atomic<LogLevel> minLevel_;
+    std::mutex mutex_;
+    char buffer_[kBufferSize];
+    std::size_t bufUsed_;
 };
 
 #define LOG_DEBUG(...) ::Logger::instance().log(::LogLevel::DEBUG, __FILE__, __LINE__, __VA_ARGS__)

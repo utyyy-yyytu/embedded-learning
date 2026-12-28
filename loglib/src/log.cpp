@@ -1,5 +1,6 @@
 #include "log.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstddef>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -56,12 +58,17 @@ bool writeAll(int fd, const char* data, std::size_t length)
 
 }  // namespace
 
-Logger::Logger() : fd_(STDERR_FILENO), minLevel_(LogLevel::INFO)
+const std::size_t Logger::kBufferSize;
+
+Logger::Logger() : fd_(STDERR_FILENO), minLevel_(LogLevel::INFO), bufUsed_(0)
 {
 }
 
 Logger::~Logger()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flushBufferLocked();
+
     if (fd_ >= 0 && fd_ != STDERR_FILENO) {
         while (::fsync(fd_) == -1 && errno == EINTR) {
         }
@@ -90,16 +97,19 @@ void Logger::init(const char* file, LogLevel level)
     }
 
     Logger& self = instance();
+    std::lock_guard<std::mutex> lock(self.mutex_);
+
+    self.flushBufferLocked();
     if (self.fd_ >= 0 && self.fd_ != STDERR_FILENO) {
         ::close(self.fd_);
     }
     self.fd_ = newFd;
-    self.minLevel_ = level;
+    self.minLevel_.store(level);
 }
 
 void Logger::log(LogLevel level, const char* file, int line, const char* fmt, ...)
 {
-    if (level < minLevel_ || fd_ < 0 || fmt == nullptr) {
+    if (level < minLevel_.load() || fmt == nullptr) {
         return;
     }
 
@@ -141,13 +151,37 @@ void Logger::log(LogLevel level, const char* file, int line, const char* fmt, ..
         record[length - 1] = '\n';
     }
 
-    if (!writeAll(fd_, record, length) && fd_ != STDERR_FILENO) {
-        (void)writeAll(STDERR_FILENO, record, length);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fd_ < 0) {
+        return;
     }
+    if (length > kBufferSize - bufUsed_) {
+        flushBufferLocked();
+    }
+    std::memcpy(buffer_ + bufUsed_, record, length);
+    bufUsed_ += length;
+    if (bufUsed_ == kBufferSize) {
+        flushBufferLocked();
+    }
+}
+
+void Logger::flushBufferLocked()
+{
+    if (bufUsed_ == 0) {
+        return;
+    }
+
+    if (!writeAll(fd_, buffer_, bufUsed_) && fd_ != STDERR_FILENO) {
+        (void)writeAll(STDERR_FILENO, buffer_, bufUsed_);
+    }
+    bufUsed_ = 0;
 }
 
 void Logger::flush()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flushBufferLocked();
+
     if (fd_ >= 0 && fd_ != STDERR_FILENO) {
         while (::fsync(fd_) == -1 && errno == EINTR) {
         }
