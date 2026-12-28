@@ -36,3 +36,14 @@ set_tests_properties(
     loglib.ring.concurrent
     PROPERTIES TIMEOUT 30
 )
+
+add_executable(loglib_test_rotation test_rotation.cpp)
+target_link_libraries(loglib_test_rotation PRIVATE loglib)
+add_test(NAME loglib.rotation.continuity COMMAND loglib_test_rotation continuity)
+add_test(NAME loglib.rotation.cleanup COMMAND loglib_test_rotation cleanup)
+
+set_tests_properties(
+    loglib.rotation.continuity
+    loglib.rotation.cleanup
+    PROPERTIES TIMEOUT 60
+)

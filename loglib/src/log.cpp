@@ -1,5 +1,6 @@
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -9,11 +10,14 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <glob.h>
 #include <mutex>
+#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -71,7 +75,10 @@ Logger::Logger()
       policy_(OverflowPolicy::Block),
       dropped_(0),
       stopping_(false),
-      processedBytes_(0)
+      processedBytes_(0),
+      maxFileSize_(0),
+      maxBackupFiles_(0),
+      rotationSerial_(0)
 {
     worker_ = std::thread(&Logger::workerLoop, this);
 }
@@ -102,7 +109,9 @@ Logger& Logger::instance()
 }
 
 void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
-                  std::size_t ringCapacityBytes)
+                  std::size_t ringCapacityBytes,
+                  std::size_t maxFileSizeBytes,
+                  std::size_t maxBackupFiles)
 {
     if (file == nullptr || *file == '\0') {
         std::fprintf(stderr, "loglib: init failed: empty file path\n");
@@ -141,6 +150,9 @@ void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
             ::close(self.fd_);
         }
         self.fd_ = newFd;
+        self.basePath_ = file;
+        self.maxFileSize_ = maxFileSizeBytes;
+        self.maxBackupFiles_ = maxBackupFiles;
     }
     self.minLevel_.store(level);
 }
@@ -255,6 +267,114 @@ void Logger::appendRecordLocked(const char* data, std::size_t length)
     }
 }
 
+std::string Logger::nextArchivePathLocked()
+{
+    char timePart[32];
+    timePart[0] = '\0';
+
+    const std::time_t now = std::time(nullptr);
+    std::tm localTime;
+    if (now != static_cast<std::time_t>(-1) &&
+        ::localtime_r(&now, &localTime) != nullptr) {
+        if (std::strftime(timePart, sizeof(timePart), "%Y-%m-%d_%H-%M-%S",
+                          &localTime) == 0) {
+            timePart[0] = '\0';
+        }
+    }
+    if (timePart[0] == '\0') {
+        std::strcpy(timePart, "unknown");
+    }
+
+    for (int attempt = 0; attempt < 1000000; ++attempt) {
+        ++rotationSerial_;
+        char suffix[80];
+        std::snprintf(suffix, sizeof(suffix), ".%s-%06lu", timePart,
+                      static_cast<unsigned long>(rotationSerial_));
+        const std::string candidate = basePath_ + suffix;
+
+        struct stat st;
+        if (::lstat(candidate.c_str(), &st) != 0 && errno == ENOENT) {
+            return candidate;
+        }
+    }
+    return std::string();
+}
+
+void Logger::cleanupOldArchivesLocked()
+{
+    if (basePath_.empty()) {
+        return;
+    }
+
+    const std::string pattern = basePath_ + ".*";
+    glob_t found;
+    std::memset(&found, 0, sizeof(found));
+    const int result = ::glob(pattern.c_str(), 0, nullptr, &found);
+    if (result == 0) {
+        std::vector<std::string> paths;
+        paths.reserve(found.gl_pathc);
+        for (std::size_t i = 0; i < found.gl_pathc; ++i) {
+            paths.push_back(found.gl_pathv[i]);
+        }
+        std::sort(paths.begin(), paths.end());
+
+        if (paths.size() > maxBackupFiles_) {
+            const std::size_t removeCount = paths.size() - maxBackupFiles_;
+            for (std::size_t i = 0; i < removeCount; ++i) {
+                ::remove(paths[i].c_str());
+            }
+        }
+    }
+    ::globfree(&found);
+}
+
+void Logger::rotateLocked()
+{
+    if (fd_ < 0 || basePath_.empty()) {
+        return;
+    }
+
+    const int oldFd = fd_;
+    while (::fsync(oldFd) == -1 && errno == EINTR) {
+    }
+    ::close(oldFd);
+    fd_ = -1;
+
+    const std::string archive = nextArchivePathLocked();
+    if (archive.empty() ||
+        ::rename(basePath_.c_str(), archive.c_str()) != 0) {
+        fd_ = ::open(basePath_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        return;
+    }
+
+    fd_ = ::open(basePath_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd_ < 0) {
+        std::fprintf(stderr, "loglib: reopen after rotation failed: %s\n",
+                     std::strerror(errno));
+        return;
+    }
+
+    cleanupOldArchivesLocked();
+}
+
+void Logger::rotateIfNeededLocked()
+{
+    if (maxFileSize_ == 0 || basePath_.empty() ||
+        fd_ < 0 || fd_ == STDERR_FILENO) {
+        return;
+    }
+
+    struct stat st;
+    if (::fstat(fd_, &st) != 0 || st.st_size < 0) {
+        return;
+    }
+    if (static_cast<std::size_t>(st.st_size) < maxFileSize_) {
+        return;
+    }
+
+    rotateLocked();
+}
+
 void Logger::workerLoop()
 {
     char chunk[kBufferSize];
@@ -269,6 +389,7 @@ void Logger::workerLoop()
             std::lock_guard<std::mutex> lock(mutex_);
             appendRecordLocked(chunk, n);
             flushBufferLocked();
+            rotateIfNeededLocked();
         }
         {
             std::lock_guard<std::mutex> lock(progressMutex_);

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <string>
 #include <thread>
 
 enum class LogLevel {
@@ -26,7 +27,9 @@ public:
     static Logger& instance();
     static void init(const char* file, LogLevel level = LogLevel::INFO,
                      OverflowPolicy policy = OverflowPolicy::Block,
-                     std::size_t ringCapacityBytes = 1024 * 1024);
+                     std::size_t ringCapacityBytes = 1024 * 1024,
+                     std::size_t maxFileSizeBytes = 16 * 1024 * 1024,
+                     std::size_t maxBackupFiles = 3);
 
     void log(LogLevel level, const char* file, int line, const char* fmt, ...)
         __attribute__((format(printf, 5, 6)));
@@ -46,6 +49,10 @@ private:
     void flushBufferLocked();
     void appendRecordLocked(const char* data, std::size_t length);
     void workerLoop();
+    void rotateIfNeededLocked();
+    void rotateLocked();
+    void cleanupOldArchivesLocked();
+    std::string nextArchivePathLocked();
 
     int fd_;
     std::atomic<LogLevel> minLevel_;
@@ -60,6 +67,11 @@ private:
     std::mutex progressMutex_;
     std::condition_variable flushDoneCv_;
     std::size_t processedBytes_;
+
+    std::string basePath_;
+    std::size_t maxFileSize_;
+    std::size_t maxBackupFiles_;
+    std::size_t rotationSerial_;
     std::thread worker_;
 };
 
