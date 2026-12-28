@@ -1,8 +1,7 @@
-add_executable(loglib_smoke_test test_placeholder.cpp)
-target_link_libraries(loglib_smoke_test PRIVATE loglib)
+add_executable(loglib_test_logger test_logger.cpp)
+target_link_libraries(loglib_test_logger PRIVATE loglib)
+add_test(NAME loglib.logger COMMAND loglib_test_logger)
 
-add_test(
-    NAME loglib.smoke
-    COMMAND loglib_smoke_test
-)
-
+add_executable(loglib_test_default_stderr test_default_stderr.cpp)
+target_link_libraries(loglib_test_default_stderr PRIVATE loglib)
+add_test(NAME loglib.default_stderr COMMAND loglib_test_default_stderr)
