@@ -57,7 +57,8 @@ int main()
     const std::string path = tempPath("multithread");
     std::remove(path.c_str());
 
-    Logger::init(path.c_str(), LogLevel::INFO, OverflowPolicy::Block, 64);
+    Logger::init(path.c_str(), LogLevel::INFO, OverflowPolicy::Block,
+                 8 * 1024);
 
     std::atomic<bool> start(false);
     std::atomic<int> ready(0);

@@ -17,6 +17,7 @@ find_package(Threads REQUIRED)
 
 add_library(loglib STATIC
     src/log.cpp
+    src/ring_buffer.cpp
 )
 
 # PUBLIC: tests and future gateway users can include <log.h> through the target.
@@ -28,7 +29,7 @@ target_include_directories(loglib
 target_compile_features(loglib PUBLIC cxx_std_11)
 target_link_libraries(loglib PUBLIC Threads::Threads)
 
-# TODO(Step 3-8): add logger sources, tests and feature targets in their Steps.
+# TODO(Step 5-8): add remaining logger features in their Steps.
 # TODO(Step 8): add warning flags and sanitizer build options here.
 
 include(CTest)

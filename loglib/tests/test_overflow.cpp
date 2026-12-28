@@ -61,7 +61,8 @@ int main()
     const std::string path = tempPath("overflow");
     std::remove(path.c_str());
 
-    Logger::init(path.c_str(), LogLevel::INFO, OverflowPolicy::Discard, 1);
+    Logger::init(path.c_str(), LogLevel::INFO, OverflowPolicy::Discard,
+                 2 * 1024);
 
     std::atomic<int> ready(0);
     std::atomic<bool> start(false);

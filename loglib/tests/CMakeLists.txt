@@ -21,3 +21,18 @@ add_test(NAME loglib.async COMMAND loglib_test_async)
 add_executable(loglib_test_overflow test_overflow.cpp)
 target_link_libraries(loglib_test_overflow PRIVATE loglib)
 add_test(NAME loglib.overflow COMMAND loglib_test_overflow)
+
+add_executable(loglib_test_ring_buffer test_ring_buffer.cpp)
+target_link_libraries(loglib_test_ring_buffer PRIVATE loglib)
+add_test(NAME loglib.ring.basic COMMAND loglib_test_ring_buffer basic)
+add_test(NAME loglib.ring.wrap COMMAND loglib_test_ring_buffer wrap)
+add_test(NAME loglib.ring.oversize COMMAND loglib_test_ring_buffer oversize)
+add_test(NAME loglib.ring.concurrent COMMAND loglib_test_ring_buffer concurrent)
+
+set_tests_properties(
+    loglib.ring.basic
+    loglib.ring.wrap
+    loglib.ring.oversize
+    loglib.ring.concurrent
+    PROPERTIES TIMEOUT 30
+)

@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstddef>
@@ -11,18 +10,16 @@
 #include <ctime>
 #include <fcntl.h>
 #include <mutex>
-#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
-#include <utility>
-#include <vector>
 
 namespace {
 
 const std::size_t kMessageSize = 1024;
 const std::size_t kRecordSize = 2048;
+const std::size_t kDefaultRingCapacity = 1024 * 1024;
 
 const char* baseName(const char* path)
 {
@@ -70,24 +67,19 @@ Logger::Logger()
     : fd_(STDERR_FILENO),
       minLevel_(LogLevel::INFO),
       bufUsed_(0),
-      queueMaxSize_(8192),
+      ring_(kDefaultRingCapacity),
       policy_(OverflowPolicy::Block),
       dropped_(0),
       stopping_(false),
-      acceptedCount_(0),
-      processedCount_(0)
+      processedBytes_(0)
 {
     worker_ = std::thread(&Logger::workerLoop, this);
 }
 
 Logger::~Logger()
 {
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        stopping_.store(true);
-    }
-    queueCv_.notify_all();
-    notFullCv_.notify_all();
+    stopping_.store(true);
+    ring_.close();
 
     if (worker_.joinable()) {
         worker_.join();
@@ -110,14 +102,16 @@ Logger& Logger::instance()
 }
 
 void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
-                  std::size_t queueMaxSize)
+                  std::size_t ringCapacityBytes)
 {
     if (file == nullptr || *file == '\0') {
         std::fprintf(stderr, "loglib: init failed: empty file path\n");
         return;
     }
-    if (queueMaxSize == 0) {
-        std::fprintf(stderr, "loglib: init failed: queue size must be positive\n");
+    if (ringCapacityBytes < kRecordSize) {
+        std::fprintf(stderr,
+                     "loglib: init failed: ring capacity must be at least %zu bytes\n",
+                     kRecordSize);
         return;
     }
 
@@ -131,11 +125,14 @@ void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
     Logger& self = instance();
     self.flush();
 
-    {
-        std::lock_guard<std::mutex> lock(self.queueMutex_);
-        self.policy_ = policy;
-        self.queueMaxSize_ = queueMaxSize;
+    if (!self.ring_.resizeCapacity(ringCapacityBytes)) {
+        std::fprintf(stderr,
+                     "loglib: init failed: ring must be empty to resize\n");
+        ::close(newFd);
+        return;
     }
+
+    self.policy_.store(policy);
     {
         std::lock_guard<std::mutex> lock(self.mutex_);
         self.flushBufferLocked();
@@ -192,41 +189,29 @@ void Logger::log(LogLevel level, const char* file, int line, const char* fmt, ..
         record[length - 1] = '\n';
     }
 
-    std::string queued(record, length);
-
-    {
-        std::unique_lock<std::mutex> lock(queueMutex_);
-        if (stopping_.load()) {
+    const OverflowPolicy policy = policy_.load();
+    if (policy == OverflowPolicy::Block) {
+        if (ring_.write(record, length) != length) {
             return;
         }
-
-        if (policy_ == OverflowPolicy::Block) {
-            notFullCv_.wait(lock, [this]() {
-                return stopping_.load() ||
-                       queue_.size() < queueMaxSize_;
-            });
-            if (stopping_.load()) {
-                return;
+    } else {
+        if (!ring_.tryWrite(record, length)) {
+            if (!stopping_.load()) {
+                dropped_.fetch_add(1);
             }
-        } else if (queue_.size() >= queueMaxSize_) {
-            dropped_.fetch_add(1);
             return;
         }
-
-        queue_.push_back(std::move(queued));
-        ++acceptedCount_;
     }
-    queueCv_.notify_one();
 }
 
 void Logger::flush()
 {
-    std::size_t target = 0;
+    const std::size_t target = ring_.totalWritten();
+
     {
-        std::unique_lock<std::mutex> lock(queueMutex_);
-        target = acceptedCount_;
+        std::unique_lock<std::mutex> lock(progressMutex_);
         flushDoneCv_.wait(lock, [this, target]() {
-            return processedCount_ >= target;
+            return processedBytes_ >= target;
         });
     }
 
@@ -254,9 +239,8 @@ void Logger::flushBufferLocked()
     bufUsed_ = 0;
 }
 
-void Logger::appendRecordLocked(const std::string& record)
+void Logger::appendRecordLocked(const char* data, std::size_t length)
 {
-    const std::size_t length = record.size();
     if (length > kBufferSize) {
         return;
     }
@@ -264,7 +248,7 @@ void Logger::appendRecordLocked(const std::string& record)
         flushBufferLocked();
     }
 
-    std::memcpy(buffer_ + bufUsed_, record.data(), length);
+    std::memcpy(buffer_ + bufUsed_, data, length);
     bufUsed_ += length;
     if (bufUsed_ == kBufferSize) {
         flushBufferLocked();
@@ -273,46 +257,23 @@ void Logger::appendRecordLocked(const std::string& record)
 
 void Logger::workerLoop()
 {
-    std::vector<std::string> batch;
+    char chunk[kBufferSize];
 
     for (;;) {
-        batch.clear();
-        std::size_t batchEnd = 0;
-        bool stopping = false;
-
-        {
-            std::unique_lock<std::mutex> lock(queueMutex_);
-            queueCv_.wait_for(lock, std::chrono::seconds(1),
-                              [this]() {
-                                  return !queue_.empty() || stopping_.load();
-                              });
-
-            while (!queue_.empty()) {
-                batch.push_back(std::move(queue_.front()));
-                queue_.pop_front();
-            }
-            batchEnd = acceptedCount_;
-            stopping = stopping_.load();
-        }
-        notFullCv_.notify_all();
-
-        if (!batch.empty()) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                for (std::size_t i = 0; i < batch.size(); ++i) {
-                    appendRecordLocked(batch[i]);
-                }
-                flushBufferLocked();
-            }
-            {
-                std::lock_guard<std::mutex> lock(queueMutex_);
-                processedCount_ = batchEnd;
-            }
-            flushDoneCv_.notify_all();
-        }
-
-        if (stopping && batch.empty()) {
+        const std::size_t n = ring_.read(chunk, sizeof(chunk));
+        if (n == 0) {
             break;
         }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            appendRecordLocked(chunk, n);
+            flushBufferLocked();
+        }
+        {
+            std::lock_guard<std::mutex> lock(progressMutex_);
+            processedBytes_ += n;
+        }
+        flushDoneCv_.notify_all();
     }
 }

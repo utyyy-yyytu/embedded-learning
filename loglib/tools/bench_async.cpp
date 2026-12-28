@@ -13,7 +13,7 @@ const int kWarmup = 2000;
 const int kSingle = 100000;
 const int kThreads = 4;
 const int kPerThread = 50000;
-const std::size_t kQueueSize = 1000000;
+const std::size_t kRingCapacityBytes = 32 * 1024 * 1024;
 
 void runSingle()
 {
@@ -96,7 +96,8 @@ void runMulti()
 
 int main()
 {
-    Logger::init("/dev/null", LogLevel::INFO, OverflowPolicy::Block, kQueueSize);
+    Logger::init("/dev/null", LogLevel::INFO, OverflowPolicy::Block,
+                 kRingCapacityBytes);
 
     for (int i = 0; i < kWarmup; ++i) {
         LOG_INFO("warmup %d", i);
@@ -112,7 +113,7 @@ int main()
         return 1;
     }
 
-    std::printf("queue capacity: %zu records, target: < 1000 ns/log\n",
-                kQueueSize);
+    std::printf("ring capacity: %zu bytes, target: < 1000 ns/log\n",
+                kRingCapacityBytes);
     return 0;
 }

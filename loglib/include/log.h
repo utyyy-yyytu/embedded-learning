@@ -1,11 +1,11 @@
 #pragma once
 
+#include "ring_buffer.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <mutex>
-#include <string>
 #include <thread>
 
 enum class LogLevel {
@@ -26,7 +26,7 @@ public:
     static Logger& instance();
     static void init(const char* file, LogLevel level = LogLevel::INFO,
                      OverflowPolicy policy = OverflowPolicy::Block,
-                     std::size_t queueMaxSize = 8192);
+                     std::size_t ringCapacityBytes = 1024 * 1024);
 
     void log(LogLevel level, const char* file, int line, const char* fmt, ...)
         __attribute__((format(printf, 5, 6)));
@@ -44,7 +44,7 @@ private:
     Logger& operator=(const Logger&) = delete;
 
     void flushBufferLocked();
-    void appendRecordLocked(const std::string& record);
+    void appendRecordLocked(const char* data, std::size_t length);
     void workerLoop();
 
     int fd_;
@@ -53,17 +53,13 @@ private:
     char buffer_[kBufferSize];
     std::size_t bufUsed_;
 
-    std::deque<std::string> queue_;
-    std::mutex queueMutex_;
-    std::condition_variable queueCv_;
-    std::condition_variable notFullCv_;
-    std::condition_variable flushDoneCv_;
-    std::size_t queueMaxSize_;
-    OverflowPolicy policy_;
+    RingBuffer ring_;
+    std::atomic<OverflowPolicy> policy_;
     std::atomic<std::size_t> dropped_;
     std::atomic<bool> stopping_;
-    std::size_t acceptedCount_;
-    std::size_t processedCount_;
+    std::mutex progressMutex_;
+    std::condition_variable flushDoneCv_;
+    std::size_t processedBytes_;
     std::thread worker_;
 };
 
