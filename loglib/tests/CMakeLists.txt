@@ -47,3 +47,12 @@ set_tests_properties(
     loglib.rotation.cleanup
     PROPERTIES TIMEOUT 60
 )
+
+add_executable(loglib_test_spsc test_spsc.cpp)
+target_link_libraries(loglib_test_spsc PRIVATE loglib)
+add_test(NAME loglib.spsc COMMAND loglib_test_spsc)
+
+set_tests_properties(
+    loglib.spsc
+    PROPERTIES TIMEOUT 60
+)
