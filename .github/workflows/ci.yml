@@ -7,15 +7,15 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: loglib
+
 jobs:
   build-and-test:
     name: Ubuntu 24.04 / GCC 13 / loglib
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-
-    defaults:
-      run:
-        working-directory: loglib
 
     steps:
       - name: Check out the repository
@@ -35,3 +35,24 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
 
+  asan-ubsan:
+    name: Ubuntu 24.04 / GCC 13 / ASan+UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Configure with AddressSanitizer and UBSan
+        run: |
+          cmake -S . -B build-asan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTING=ON \
+            -DLOGLIB_ENABLE_ASAN=ON
+
+      - name: Build with sanitizers
+        run: cmake --build build-asan --parallel
+
+      - name: Run tests with sanitizers
+        run: ctest --test-dir build-asan --output-on-failure

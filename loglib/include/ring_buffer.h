@@ -34,9 +34,9 @@ public:
 private:
     char* buffer_;
     std::size_t capacity_;
-    std::size_t head_;
-    std::size_t tail_;
-    std::size_t count_;
+    alignas(64) std::size_t head_;
+    alignas(64) std::size_t tail_;
+    alignas(64) std::size_t count_;
     std::size_t totalWritten_;
     bool closed_;
     std::mutex mutex_;
