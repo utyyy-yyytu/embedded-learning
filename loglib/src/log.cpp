@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <mutex>
+#include <signal.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -24,6 +25,13 @@ namespace {
 const std::size_t kMessageSize = 1024;
 const std::size_t kRecordSize = 2048;
 const std::size_t kDefaultRingCapacity = 1024 * 1024;
+
+volatile sig_atomic_t g_crashFd = -1;
+volatile sig_atomic_t g_crashBufUsed = 0;
+const char* g_crashBuffer = nullptr;
+
+const char kCrashPrefix[] = "\n[崩溃] 信号 ";
+const char kCrashNewline[] = "\n";
 
 const char* baseName(const char* path)
 {
@@ -63,6 +71,53 @@ bool writeAll(int fd, const char* data, std::size_t length)
     return true;
 }
 
+void writeSignalNumber(int fd, int number)
+{
+    char digits[16];
+    char* begin = digits + sizeof(digits);
+    unsigned int value = static_cast<unsigned int>(number);
+    do {
+        *--begin = static_cast<char>('0' + value % 10u);
+        value /= 10u;
+    } while (value != 0u);
+
+    (void)writeAll(fd, begin,
+                   static_cast<std::size_t>((digits + sizeof(digits)) - begin));
+}
+
+void crashSignalHandler(int sig, siginfo_t*, void*)
+{
+    int fd = static_cast<int>(g_crashFd);
+    if (fd < 0) {
+        fd = STDERR_FILENO;
+    }
+
+    (void)writeAll(fd, kCrashPrefix, sizeof(kCrashPrefix) - 1);
+    writeSignalNumber(fd, sig);
+    (void)writeAll(fd, kCrashNewline, sizeof(kCrashNewline) - 1);
+
+    const sig_atomic_t used = g_crashBufUsed;
+    if (g_crashBuffer != nullptr && used > 0) {
+        (void)writeAll(fd, g_crashBuffer, static_cast<std::size_t>(used));
+    }
+
+    ::raise(sig);
+}
+
+void installCrashHandlers()
+{
+    const int signals[] = {SIGSEGV, SIGABRT, SIGFPE, SIGBUS};
+    struct sigaction action;
+    std::memset(&action, 0, sizeof(action));
+    action.sa_sigaction = crashSignalHandler;
+    ::sigfillset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+
+    for (std::size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        ::sigaction(signals[i], &action, nullptr);
+    }
+}
+
 }  // namespace
 
 const std::size_t Logger::kBufferSize;
@@ -80,6 +135,11 @@ Logger::Logger()
       maxBackupFiles_(0),
       rotationSerial_(0)
 {
+    g_crashBuffer = buffer_;
+    g_crashBufUsed = 0;
+    g_crashFd = static_cast<sig_atomic_t>(fd_);
+    installCrashHandlers();
+
     worker_ = std::thread(&Logger::workerLoop, this);
 }
 
@@ -98,6 +158,7 @@ Logger::~Logger()
     if (fd_ >= 0 && fd_ != STDERR_FILENO) {
         while (::fsync(fd_) == -1 && errno == EINTR) {
         }
+        g_crashFd = -1;
         ::close(fd_);
     }
 }
@@ -147,9 +208,11 @@ void Logger::init(const char* file, LogLevel level, OverflowPolicy policy,
         self.flushBufferLocked();
 
         if (self.fd_ >= 0 && self.fd_ != STDERR_FILENO) {
+            g_crashFd = -1;
             ::close(self.fd_);
         }
         self.fd_ = newFd;
+        g_crashFd = static_cast<sig_atomic_t>(newFd);
         self.basePath_ = file;
         self.maxFileSize_ = maxFileSizeBytes;
         self.maxBackupFiles_ = maxBackupFiles;
@@ -249,6 +312,7 @@ void Logger::flushBufferLocked()
         (void)writeAll(STDERR_FILENO, buffer_, bufUsed_);
     }
     bufUsed_ = 0;
+    g_crashBufUsed = 0;
 }
 
 void Logger::appendRecordLocked(const char* data, std::size_t length)
@@ -262,6 +326,7 @@ void Logger::appendRecordLocked(const char* data, std::size_t length)
 
     std::memcpy(buffer_ + bufUsed_, data, length);
     bufUsed_ += length;
+    g_crashBufUsed = static_cast<sig_atomic_t>(bufUsed_);
     if (bufUsed_ == kBufferSize) {
         flushBufferLocked();
     }
@@ -334,6 +399,7 @@ void Logger::rotateLocked()
         return;
     }
 
+    g_crashFd = -1;
     const int oldFd = fd_;
     while (::fsync(oldFd) == -1 && errno == EINTR) {
     }
@@ -344,6 +410,9 @@ void Logger::rotateLocked()
     if (archive.empty() ||
         ::rename(basePath_.c_str(), archive.c_str()) != 0) {
         fd_ = ::open(basePath_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd_ >= 0) {
+            g_crashFd = static_cast<sig_atomic_t>(fd_);
+        }
         return;
     }
 
@@ -353,6 +422,7 @@ void Logger::rotateLocked()
                      std::strerror(errno));
         return;
     }
+    g_crashFd = static_cast<sig_atomic_t>(fd_);
 
     cleanupOldArchivesLocked();
 }
