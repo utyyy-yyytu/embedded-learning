@@ -1,10 +1,11 @@
 #include "bounded_queue.hpp"
+#include "data_source.hpp"
+#include "mock_sensor_source.hpp"
 #include "reading.hpp"
 #include "window_aggregator.hpp"
 
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <functional>
@@ -17,39 +18,28 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-const double kPi = 3.14159265358979323846;
 volatile std::sig_atomic_t g_stop_requested = 0;
 
 void onSignal(int) {
     g_stop_requested = 1;
 }
 
-void producerLoop(BoundedQueue<ReadingBatch>& queue, Clock::time_point origin) {
+void producerLoop(BoundedQueue<ReadingBatch>& queue,
+                  DataSource& source,
+                  Clock::time_point origin) {
     auto next = origin;
     for (;;) {
         const auto now = Clock::now();
         if (now < next) {
             std::this_thread::sleep_until(next);
         }
-        const auto captured = Clock::now();
-        const double t = std::chrono::duration<double>(captured - origin).count();
-
-        Reading temperature;
-        temperature.source = "mock.sht30";
-        temperature.metric = "temperature";
-        temperature.value = 25.0 + 5.0 * std::sin(2.0 * kPi * t / 20.0);
-        temperature.captured_at = captured;
-
-        Reading humidity = temperature;
-        humidity.metric = "humidity";
-        humidity.value = 50.0 + 15.0 * std::sin(2.0 * kPi * t / 30.0);
 
         ReadingBatch batch;
-        batch.reserve(2);
-        batch.push_back(temperature);
-        batch.push_back(humidity);
-        if (!queue.push(batch)) {
-            break;
+        const bool read_ok = source.read(batch);
+        if (read_ok && !batch.empty()) {
+            if (!queue.push(batch)) {
+                break;
+            }
         }
 
         next += std::chrono::milliseconds(100);
@@ -173,12 +163,17 @@ int main(int argc, char** argv) {
     BoundedQueue<Report> report_queue(32);
     WindowAggregator aggregator(origin, std::chrono::seconds(10));
 
-    std::thread producer(producerLoop, std::ref(sensor_queue), origin);
+    CompositeSource source("mock.composite");
+    source.add(std::unique_ptr<DataSource>(new MockSensorSource("mock.sht30")));
+
+    std::thread producer(producerLoop, std::ref(sensor_queue),
+                         std::ref(source), origin);
     std::thread aggregate(aggregatorLoop, std::ref(sensor_queue),
                           std::ref(report_queue), std::ref(aggregator));
     std::thread reporter(reporterLoop, std::ref(report_queue), origin);
 
-    std::cout << "[main] started: mock 10 Hz, window 10 s\n";
+    std::cout << "[main] started: mock 10 Hz, window 10 s, sources="
+              << source.name() << '\n';
 
     const auto deadline = origin + std::chrono::seconds(run_seconds);
     while (g_stop_requested == 0) {
