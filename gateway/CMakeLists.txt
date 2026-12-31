@@ -9,9 +9,17 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 include(CTest)
 
+# 复用项目①的 loglib，但不把它的测试套件并入网关 CTest。
+set(GATEWAY_BUILD_TESTING ${BUILD_TESTING})
+set(BUILD_TESTING OFF)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../loglib"
+                 "${CMAKE_CURRENT_BINARY_DIR}/loglib-build"
+                 EXCLUDE_FROM_ALL)
+set(BUILD_TESTING ${GATEWAY_BUILD_TESTING})
+
 add_executable(gateway src/main.cpp)
 target_compile_options(gateway PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(gateway PRIVATE Threads::Threads)
+target_link_libraries(gateway PRIVATE Threads::Threads loglib)
 
 if(BUILD_TESTING)
     add_executable(test_bounded_queue tests/test_bounded_queue.cpp)
@@ -31,4 +39,9 @@ if(BUILD_TESTING)
     target_compile_options(test_data_source PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(test_data_source PRIVATE Threads::Threads)
     add_test(NAME data_source COMMAND test_data_source)
+
+    add_executable(test_logging tests/test_logging.cpp)
+    target_compile_options(test_logging PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_logging PRIVATE Threads::Threads loglib)
+    add_test(NAME logging COMMAND test_logging)
 endif()

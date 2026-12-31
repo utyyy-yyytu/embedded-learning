@@ -1,5 +1,6 @@
 #include "bounded_queue.hpp"
 #include "data_source.hpp"
+#include "log.h"
 #include "mock_sensor_source.hpp"
 #include "reading.hpp"
 #include "window_aggregator.hpp"
@@ -36,6 +37,9 @@ void producerLoop(BoundedQueue<ReadingBatch>& queue,
 
         ReadingBatch batch;
         const bool read_ok = source.read(batch);
+        if (!read_ok) {
+            LOG_WARN("sensor read failed: source=%s", source.name().c_str());
+        }
         if (read_ok && !batch.empty()) {
             if (!queue.push(batch)) {
                 break;
@@ -98,6 +102,16 @@ void printReport(const Report& report, Clock::time_point origin) {
                   << " max=" << metric.max << '\n';
     }
     std::cout.flush();
+
+    LOG_INFO("[report] window=%llu begin_s=%.3f end_s=%.3f metrics=%llu",
+             static_cast<unsigned long long>(report.window_index), begin, end,
+             static_cast<unsigned long long>(report.metrics.size()));
+    for (const MetricStats& metric : report.metrics) {
+        LOG_INFO("[report] %s.%s n=%llu mean=%.3f min=%.3f max=%.3f",
+                 metric.source.c_str(), metric.metric.c_str(),
+                 static_cast<unsigned long long>(metric.count),
+                 metric.mean, metric.min, metric.max);
+    }
 }
 
 void reporterLoop(BoundedQueue<Report>& reports, Clock::time_point origin) {
@@ -128,14 +142,17 @@ bool parseLong(const char* text, long& value) {
 }
 
 void printUsage(const char* program) {
-    std::cerr << "usage: " << program << " [--run-seconds N]\n"
-              << "  N = 0 (default): run until SIGINT/SIGTERM\n";
+    std::cerr << "usage: " << program
+              << " [--run-seconds N] [--log-file PATH]\n"
+              << "  N = 0 (default): run until SIGINT/SIGTERM\n"
+              << "  PATH (default): /tmp/gateway.log\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     long run_seconds = 0;
+    std::string log_file = "/tmp/gateway.log";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--run-seconds" && i + 1 < argc) {
@@ -146,6 +163,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
             run_seconds = parsed;
+        } else if (arg == "--log-file" && i + 1 < argc) {
+            log_file = argv[++i];
+            if (log_file.empty()) {
+                std::cerr << "invalid --log-file value\n";
+                return 2;
+            }
         } else if (arg == "--help") {
             printUsage(argv[0]);
             return 0;
@@ -157,6 +180,7 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
+    Logger::init(log_file.c_str(), LogLevel::INFO, OverflowPolicy::Block);
 
     const auto origin = Clock::now();
     BoundedQueue<ReadingBatch> sensor_queue(256);
@@ -173,7 +197,9 @@ int main(int argc, char** argv) {
     std::thread reporter(reporterLoop, std::ref(report_queue), origin);
 
     std::cout << "[main] started: mock 10 Hz, window 10 s, sources="
-              << source.name() << '\n';
+              << source.name() << ", log_file=" << log_file << '\n';
+    LOG_INFO("[main] started: mock 10 Hz, window 10 s, sources=%s",
+             source.name().c_str());
 
     const auto deadline = origin + std::chrono::seconds(run_seconds);
     while (g_stop_requested == 0) {
@@ -184,6 +210,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "[main] stopping\n";
+    LOG_INFO("[main] stopping");
 
     // Let producers stop; consumers stay alive to drain every queued batch.
     sensor_queue.stop();
@@ -192,7 +219,12 @@ int main(int argc, char** argv) {
     report_queue.stop();
     reporter.join();
 
+    const std::size_t log_dropped = Logger::droppedCount();
+    LOG_INFO("[main] stopped; dropped_batches=%llu log_dropped=%llu",
+             static_cast<unsigned long long>(sensor_queue.dropped()),
+             static_cast<unsigned long long>(log_dropped));
+    Logger::instance().flush();
     std::cout << "[main] stopped; dropped_batches=" << sensor_queue.dropped()
-              << '\n';
+              << "; log_dropped=" << log_dropped << '\n';
     return 0;
 }
