@@ -7,13 +7,15 @@ RK3568 multi-sensor data acquisition and reporting gateway. C++11 / Linux.
 Step 1 built the Mock three-stage pipeline; Step 2 added the `DataSource`
 interface and composite fault isolation; Step 3 linked the gateway to the
 original async loglib from project 1; Step 4 measured logging overhead.
-Networking and real hardware sources are added in later steps.
+Step 5 added an epoll-based HTTP ingress (`GET /health`, `POST /ingest`).
+WebSocket, real hardware sources, and MQTT are added in later steps.
 
 ## Architecture
 
 ```
-[10 Hz Mock producer] -> BoundedQueue<ReadingBatch> -> WindowAggregator
-    -> BoundedQueue<Report> -> reporter / async loglib
+[10 Hz Mock producer] --push----\
+                                +--> BoundedQueue<ReadingBatch> -> WindowAggregator
+[HTTP POST /ingest] ---tryPush--/        -> BoundedQueue<Report> -> reporter / async loglib
 ```
 
 The two queues are business-data queues. The log queue is loglib's own
@@ -21,13 +23,14 @@ The two queues are business-data queues. The log queue is loglib's own
 
 ## Build and test
 
-Run these commands from the gateway directory.
-
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+The debug build runs six CTest cases: `bounded_queue`, `window_aggregator`,
+`data_source`, `logging`, `http_ingest`, `http_server`.
 
 Run the Mock pipeline:
 
@@ -51,6 +54,35 @@ setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure
 `setarch -R` disables ASLR for that command only. On Ubuntu 24.04 with GCC 13,
 the TSan runtime can otherwise stop with
 `FATAL: ThreadSanitizer: unexpected memory mapping` before any test starts.
+
+## HTTP ingress
+
+The HTTP server uses level-triggered epoll (`EPOLLIN`/`EPOLLOUT`, no
+`EPOLLET`), non-blocking sockets, one server thread, and an eventfd wake-up
+for `HttpServer::stop()`. Each response uses `Connection: close`.
+
+Defaults are `127.0.0.1:8080`; `--http-port` and `--http-bind` override them,
+and `--http-port 0` disables HTTP. Limits: 8 KiB request headers, 4 KiB
+body, 128 connections, and a 5 second idle timeout.
+
+- `GET /health` returns `200 OK` with body `ok`.
+- `POST /ingest` expects `application/x-www-form-urlencoded` with
+  `source`, `metric`, and `value`. A valid request adds one `Reading` to the
+  same `sensor_queue` used by the Mock producer and returns `202 Accepted`.
+  Invalid bodies return 400; queue-full or stopped is 503. The HTTP handler
+  uses `tryPush`, so a full queue never blocks the epoll thread.
+
+Example (run from the gateway directory; a second terminal or background job
+must be running the gateway with `--http-port 18080`):
+
+```
+python3 tools/http_smoke.py
+```
+
+The smoke client posts `source=http.sensor&metric=temperature&value=26.5`
+and then calls `/health`. The next 10 second window report contains
+`http.sensor.temperature n=1 mean=26.500 ...`, and the async log records
+`http ingest accepted`.
 
 ## Logging benchmark
 

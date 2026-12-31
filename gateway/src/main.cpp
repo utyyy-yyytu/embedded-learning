@@ -1,5 +1,7 @@
 #include "bounded_queue.hpp"
 #include "data_source.hpp"
+#include "http_ingest.hpp"
+#include "http_server.hpp"
 #include "log.h"
 #include "mock_sensor_source.hpp"
 #include "reading.hpp"
@@ -143,9 +145,11 @@ bool parseLong(const char* text, long& value) {
 
 void printUsage(const char* program) {
     std::cerr << "usage: " << program
-              << " [--run-seconds N] [--log-file PATH]\n"
+              << " [--run-seconds N] [--log-file PATH]"
+              << " [--http-port N] [--http-bind ADDR]\n"
               << "  N = 0 (default): run until SIGINT/SIGTERM\n"
-              << "  PATH (default): /tmp/gateway.log\n";
+              << "  PATH (default): /tmp/gateway.log\n"
+              << "  HTTP (default): 127.0.0.1:8080; --http-port 0 disables it\n";
 }
 
 }  // namespace
@@ -153,6 +157,8 @@ void printUsage(const char* program) {
 int main(int argc, char** argv) {
     long run_seconds = 0;
     std::string log_file = "/tmp/gateway.log";
+    int http_port = 8080;
+    std::string http_bind = "127.0.0.1";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--run-seconds" && i + 1 < argc) {
@@ -169,6 +175,20 @@ int main(int argc, char** argv) {
                 std::cerr << "invalid --log-file value\n";
                 return 2;
             }
+        } else if (arg == "--http-port" && i + 1 < argc) {
+            long parsed = 0;
+            if (!parseLong(argv[++i], parsed) || parsed < 0 ||
+                parsed > 65535) {
+                std::cerr << "invalid --http-port value\n";
+                return 2;
+            }
+            http_port = static_cast<int>(parsed);
+        } else if (arg == "--http-bind" && i + 1 < argc) {
+            http_bind = argv[++i];
+            if (http_bind.empty()) {
+                std::cerr << "invalid --http-bind value\n";
+                return 2;
+            }
         } else if (arg == "--help") {
             printUsage(argv[0]);
             return 0;
@@ -180,6 +200,9 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
+#ifdef SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     Logger::init(log_file.c_str(), LogLevel::INFO, OverflowPolicy::Block);
 
     const auto origin = Clock::now();
@@ -189,6 +212,53 @@ int main(int argc, char** argv) {
 
     CompositeSource source("mock.composite");
     source.add(std::unique_ptr<DataSource>(new MockSensorSource("mock.sht30")));
+
+    HttpServer::Handler ingest_handler =
+        [&sensor_queue](const HttpServer::Request& request)
+        -> HttpServer::Response {
+        IngestReading incoming;
+        if (!parseIngestBody(request.body, incoming)) {
+            LOG_WARN("http ingest rejected: invalid form body");
+            return HttpServer::Response(400, "text/plain; charset=utf-8",
+                                        "invalid body\n");
+        }
+
+        Reading reading;
+        reading.source = incoming.source;
+        reading.metric = incoming.metric;
+        reading.value = incoming.value;
+        reading.captured_at = Clock::now();
+
+        ReadingBatch batch;
+        batch.push_back(reading);
+        if (!sensor_queue.tryPush(batch)) {
+            LOG_WARN("http ingest rejected: sensor queue unavailable");
+            return HttpServer::Response(503, "text/plain; charset=utf-8",
+                                        "sensor queue unavailable\n");
+        }
+
+        LOG_INFO("http ingest accepted: source=%s metric=%s value=%.3f",
+                 incoming.source.c_str(), incoming.metric.c_str(),
+                 incoming.value);
+        return HttpServer::Response(202, "text/plain; charset=utf-8",
+                                    "accepted\n");
+    };
+
+    HttpServer http_server(http_bind, static_cast<std::uint16_t>(http_port),
+                           ingest_handler);
+    if (http_port != 0) {
+        std::string http_error;
+        if (!http_server.start(http_error)) {
+            std::cerr << "[main] HTTP start failed: " << http_error << '\n';
+            LOG_ERROR("HTTP start failed: %s", http_error.c_str());
+            Logger::instance().flush();
+            return 3;
+        }
+        std::cout << "[main] HTTP listening on " << http_bind << ':'
+                  << http_server.boundPort() << '\n';
+        LOG_INFO("[main] HTTP listening on %s:%u", http_bind.c_str(),
+                 static_cast<unsigned>(http_server.boundPort()));
+    }
 
     std::thread producer(producerLoop, std::ref(sensor_queue),
                          std::ref(source), origin);
@@ -213,6 +283,7 @@ int main(int argc, char** argv) {
     LOG_INFO("[main] stopping");
 
     // Let producers stop; consumers stay alive to drain every queued batch.
+    http_server.stop();
     sensor_queue.stop();
     producer.join();
     aggregate.join();

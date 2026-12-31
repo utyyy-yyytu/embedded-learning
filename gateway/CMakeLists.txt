@@ -17,7 +17,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../loglib"
                  EXCLUDE_FROM_ALL)
 set(BUILD_TESTING ${GATEWAY_BUILD_TESTING})
 
-add_executable(gateway src/main.cpp)
+add_executable(gateway src/main.cpp src/http_server.cpp)
 target_compile_options(gateway PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(gateway PRIVATE Threads::Threads loglib)
 
@@ -48,4 +48,19 @@ if(BUILD_TESTING)
     target_compile_options(test_logging PRIVATE -Wall -Wextra -Wpedantic)
     target_link_libraries(test_logging PRIVATE Threads::Threads loglib)
     add_test(NAME logging COMMAND test_logging)
+
+    add_executable(test_http_ingest tests/test_http_ingest.cpp)
+    target_include_directories(test_http_ingest PRIVATE src)
+    target_compile_options(test_http_ingest PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME http_ingest COMMAND test_http_ingest)
+
+    add_executable(test_http_server
+        tests/test_http_server.cpp
+        src/http_server.cpp
+    )
+    target_include_directories(test_http_server PRIVATE src)
+    target_compile_options(test_http_server PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_http_server PRIVATE Threads::Threads)
+    add_test(NAME http_server COMMAND test_http_server)
+    set_tests_properties(http_server PROPERTIES TIMEOUT 20)
 endif()
